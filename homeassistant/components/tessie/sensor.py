@@ -25,7 +25,7 @@ from homeassistant.const import (
     UnitOfTemperature,
     UnitOfTime,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.typing import StateType
 from homeassistant.util import dt as dt_util
@@ -48,14 +48,6 @@ from .helpers import charge_state_to_option
 from .models import TessieEnergyData, TessieVehicleData
 
 
-@callback
-def minutes_to_datetime(value: StateType) -> datetime | None:
-    """Convert relative minutes into absolute datetime."""
-    if isinstance(value, (int, float)) and value > 0:
-        return dt_util.now() + timedelta(minutes=value)
-    return None
-
-
 @dataclass(frozen=True, kw_only=True)
 class TessieSensorEntityDescription(SensorEntityDescription):
     """Describes Tessie Sensor entity."""
@@ -63,6 +55,13 @@ class TessieSensorEntityDescription(SensorEntityDescription):
     data_key: str | None = None
     value_fn: Callable[[StateType], StateType | datetime] = lambda x: x
     available_fn: Callable[[StateType], bool] = lambda _: True
+
+
+@dataclass(frozen=True, kw_only=True)
+class TessieTimeSensorEntityDescription(SensorEntityDescription):
+    """Describes a Tessie sensor that turns relative minutes into a timestamp."""
+
+    variance: timedelta
 
 
 DESCRIPTIONS: tuple[TessieSensorEntityDescription, ...] = (
@@ -111,12 +110,6 @@ DESCRIPTIONS: tuple[TessieSensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfSpeed.MILES_PER_HOUR,
         device_class=SensorDeviceClass.SPEED,
         entity_category=EntityCategory.DIAGNOSTIC,
-    ),
-    TessieSensorEntityDescription(
-        key="charge_state_minutes_to_full_charge",
-        device_class=SensorDeviceClass.TIMESTAMP,
-        entity_category=EntityCategory.DIAGNOSTIC,
-        value_fn=minutes_to_datetime,
     ),
     TessieSensorEntityDescription(
         key="charge_state_battery_range",
@@ -342,6 +335,15 @@ DESCRIPTIONS: tuple[TessieSensorEntityDescription, ...] = (
     ),
 )
 
+VEHICLE_TIME_DESCRIPTIONS: tuple[TessieTimeSensorEntityDescription, ...] = (
+    TessieTimeSensorEntityDescription(
+        key="charge_state_minutes_to_full_charge",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        variance=timedelta(minutes=4),
+    ),
+)
+
 ENERGY_LIVE_DESCRIPTIONS: tuple[TessieSensorEntityDescription, ...] = (
     TessieSensorEntityDescription(
         key="solar_power",
@@ -495,6 +497,11 @@ async def async_setup_entry(
                 for vehicle in entry.runtime_data.vehicles
                 for description in DESCRIPTIONS
             ),
+            (  # Add vehicle time sensors
+                TessieVehicleTimeSensorEntity(vehicle, description)
+                for vehicle in entry.runtime_data.vehicles
+                for description in VEHICLE_TIME_DESCRIPTIONS
+            ),
             (  # Add energy site info
                 TessieEnergyInfoSensorEntity(energysite, description)
                 for energysite in entry.runtime_data.energysites
@@ -553,6 +560,34 @@ class TessieVehicleSensorEntity(TessieEntity, SensorEntity):
     def available(self) -> bool:
         """Return if sensor is available."""
         return super().available and self.entity_description.available_fn(self.get())
+
+
+class TessieVehicleTimeSensorEntity(TessieEntity, SensorEntity):
+    """Tessie vehicle sensor that turns relative minutes into a timestamp."""
+
+    entity_description: TessieTimeSensorEntityDescription
+
+    def __init__(
+        self,
+        vehicle: TessieVehicleData,
+        description: TessieTimeSensorEntityDescription,
+    ) -> None:
+        """Initialize the sensor."""
+        self.entity_description = description
+        # The vehicle reports whole minutes, so ignore the drift between polls
+        self._get_timestamp = ignore_variance(
+            lambda minutes: dt_util.now() + timedelta(minutes=minutes),
+            description.variance,
+        )
+        super().__init__(vehicle, description.key)
+
+    @override
+    def _async_update_attrs(self) -> None:
+        """Update the attributes of the sensor."""
+        if isinstance(value := self._value, int | float) and value > 0:
+            self._attr_native_value = self._get_timestamp(value)
+        else:
+            self._attr_native_value = None
 
 
 class TessieEnergyLiveSensorEntity(TessieEnergyEntity, SensorEntity):
